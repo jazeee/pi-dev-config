@@ -127,6 +127,8 @@ controller, or job per file, grouped in named directories.
 
 ## Pull requests
 
+- For repos that do work on branches outside of main, just commit and create a draft pr. Don't wait for local review.
+- Don't bother running backend tests before pushing. (lint and fast things are fine)
 - Always open pull requests in draft mode (`gh pr create --draft --fill-first`). Let a human
   mark them ready for review. Make sure to set the pr title and body as well if you are in a stacked branch.
 - Never wait or poll for CI to go green. Open the pull request, report the URL,
