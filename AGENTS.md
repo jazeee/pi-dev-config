@@ -21,6 +21,34 @@ separate, and apply to every line of code you write.
 - Use `/**` JSDoc for documenting the API of a function, not for explaining why
   the function exists.
 
+## Functions
+
+Ignoring React components and classes, every function name is imperative: the verb comes first,
+and the rest of the name is what the verb acts on. A function is an action, so it is
+never named with a noun, not even when it returns that noun.
+
+```typescript
+// Correct: verb first
+function parseHeader(header: string): Header {}
+function buildQuery(filters: Filters): Query {}
+function isDefined(value: unknown): boolean {}
+function getValue(): Value {}
+
+// Wrong: noun, or verb buried after the noun
+function tokenFingerprint(token: string): string {}
+function headerParser(header: string): Header {}
+function queryBuilder(filters: Filters): Query {}
+```
+
+React components are declared with `function` but are not called as functions;
+they stay nouns (`FlowDefinitionsTable`), as do classes.
+
+When passing more than one value, almost always use a single argument in TypeScript functions
+as a shaped object.
+`function copyFile({ sourceFile: File, targetFile: File }) {}`
+Rare cases, it may make sense to have a single argument, followed by an option object.
+`function updateFile(file: File, attributes: { permissions });`
+
 ## Nullability
 
 - Test absence with `isDefined`. Never compare against `null` or `undefined`
@@ -55,6 +83,21 @@ because the reader will otherwise assume this rule.
 
 - Inline by default. A single-use constant, derived value, or handler belongs at
   its point of use, not in a named binding above it.
+- Inline trivial literals. A number or string whose meaning is already clear
+  from the surrounding call does not earn a `SCREAMING_CASE` constant; the
+  constant only adds a lookup. Name a literal only when it is used more than
+  once, or when the value is genuinely arbitrary and the name carries
+  information the call site cannot.
+
+```typescript
+// Correct
+.digest('hex').slice(0, 12);
+
+// Wrong
+const FINGERPRINT_LENGTH = 12;
+.digest('hex').slice(0, FINGERPRINT_LENGTH);
+```
+
 - Extract only when the code is used in more than one place **and** is
   non-trivial. Reuse alone is not enough; neither is complexity alone.
 - Event handlers go inline in JSX, always, even when the logic is long.
@@ -133,7 +176,7 @@ controller, or job per file, grouped in named directories.
   mark them ready for review. Make sure to set the pr title and body as well if you are in a stacked branch.
 - Never wait or poll for CI to go green. Open the pull request, report the URL,
   and hand back control. Do not `sleep` in a loop waiting on checks.
-- Verify locally instead: run the relevant lint, typecheck, build and tests
+- Verify locally instead: run the relevant lint, typecheck, build, (but only test unit, not db)
   before pushing. CI is the human's signal to read, not yours to babysit.
 - Only inspect CI when the user asks, or when you already know a specific check
   failed and are fixing it.

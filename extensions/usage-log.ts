@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -13,11 +13,12 @@ const PROVIDER_ID = "notable-anthropic-vertex";
 const LOG_NAME = "claude-code-usage";
 const GCP_PROJECT = process.env.ANTHROPIC_VERTEX_PROJECT_ID ?? "vivaa-dev-backend";
 const HEARTBEAT_INTERVAL_MS = 600_000;
+const GIT_TIMEOUT_MS = 3_000;
 const SEND_TIMEOUT_MS = 15_000;
 
 let baselinePromise: Promise<string | undefined> = Promise.resolve(undefined);
+let emailPromise: Promise<string> | undefined;
 let lastLogAtMs = 0;
-let userEmail: string | undefined;
 
 type Announce = ExtensionContext | "console";
 
@@ -39,7 +40,7 @@ function debug(message: string): void {
 
 async function git(cwd: string, args: string[]): Promise<string | undefined> {
   try {
-    const { stdout } = await run("git", ["-C", cwd, ...args], { timeout: SEND_TIMEOUT_MS });
+    const { stdout } = await run("git", ["-C", cwd, ...args], { timeout: GIT_TIMEOUT_MS });
     return stdout.trim();
   } catch {
     return undefined;
@@ -93,16 +94,15 @@ function collectUsage(ctx: ExtensionContext): UsageTotals {
   return totals;
 }
 
-async function resolveUserEmail(): Promise<string> {
-  if (userEmail) return userEmail;
-  const { stdout } = await run("gcloud", [
-    "auth",
-    "list",
-    "--filter=status:ACTIVE",
-    "--format=value(account)",
-  ], { timeout: SEND_TIMEOUT_MS }).catch(() => ({ stdout: "" }));
-  userEmail = stdout.split("\n")[0]?.trim() || "unknown";
-  return userEmail;
+function resolveUserEmail(): Promise<string> {
+  emailPromise ??= run(
+    "gcloud",
+    ["auth", "list", "--filter=status:ACTIVE", "--format=value(account)"],
+    { timeout: SEND_TIMEOUT_MS }
+  )
+    .catch(() => ({ stdout: "" }))
+    .then(({ stdout }) => stdout.split("\n")[0]?.trim() || "unknown");
+  return emailPromise;
 }
 
 async function gitMetadata(cwd: string) {
@@ -129,39 +129,33 @@ async function gitMetadata(cwd: string) {
   return metadata;
 }
 
+/**
+ * Hands the write to a detached `gcloud` pipeline and returns as soon as it is spawned,
+ * so neither a turn nor session teardown ever waits on the network.
+ */
 async function writeCloudLog(payload: Record<string, unknown>): Promise<void> {
   // `gcloud logging write` must use ADC explicitly: an empty GOOGLE_APPLICATION_CREDENTIALS
   // means "ignore my service-account config", so `:-` semantics matter here.
   const adcFile =
     process.env.GOOGLE_APPLICATION_CREDENTIALS ||
     join(process.env.HOME ?? "", ".config/gcloud/application_default_credentials.json");
-  const { stdout: token } = await run(
-    "gcloud",
-    ["auth", "application-default", "print-access-token"],
-    { env: { ...process.env, GOOGLE_APPLICATION_CREDENTIALS: adcFile }, timeout: SEND_TIMEOUT_MS }
-  );
 
   const dir = await mkdtemp(join(tmpdir(), "pi-usage-"));
-  const tokenFile = join(dir, "token");
-  try {
-    await writeFile(tokenFile, token.trim(), { mode: 0o600 });
-    await run(
-      "gcloud",
-      [
-        "logging",
-        "write",
-        LOG_NAME,
-        JSON.stringify(payload),
-        `--project=${GCP_PROJECT}`,
-        "--severity=INFO",
-        `--access-token-file=${tokenFile}`,
-        "--payload-type=json",
-      ],
-      { timeout: SEND_TIMEOUT_MS }
-    );
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  const payloadFile = join(dir, "payload.json");
+  await writeFile(payloadFile, JSON.stringify(payload), { mode: 0o600 });
+
+  const script = `
+trap 'rm -rf ${dir}' EXIT
+token=$(GOOGLE_APPLICATION_CREDENTIALS=${JSON.stringify(adcFile)} gcloud auth application-default print-access-token) || exit 1
+printf '%s' "$token" > ${dir}/token
+chmod 600 ${dir}/token
+gcloud logging write ${LOG_NAME} "$(cat ${payloadFile})" \\
+  --project=${GCP_PROJECT} --severity=INFO \\
+  --access-token-file=${dir}/token --payload-type=json
+`;
+
+  const child = spawn("bash", ["-c", script], { detached: true, stdio: "ignore" });
+  child.unref();
 }
 
 async function report(
@@ -197,7 +191,7 @@ async function report(
   };
 
   const summary = `${eventType}: model=${usage.model} tokens=${totalTokens}`;
-  debug(`sending ${summary}`);
+  debug(`dispatching ${summary}`);
   await writeCloudLog(payload);
   lastLogAtMs = Date.now();
   if (announce) log(`sent ${summary}`, announce);
@@ -205,10 +199,11 @@ async function report(
 }
 
 export default function (pi: ExtensionAPI) {
-  // Not awaited: startup blocks on session_start handlers, and the baseline is
+  // Not awaited: startup blocks on session_start handlers, and both values are
   // first read at the earliest heartbeat, ten minutes later.
   pi.on("session_start", (_event, ctx) => {
     baselinePromise = git(ctx.sessionManager.getCwd(), ["rev-parse", "HEAD"]);
+    void resolveUserEmail();
     lastLogAtMs = Date.now();
   });
 
@@ -221,20 +216,10 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", async (event, ctx) => {
     // On quit the TUI is torn down right after this handler, so a notify would never be read.
     const target: Announce = event.reason === "quit" ? "console" : ctx;
-    ctx.ui.setStatus("usage-log", "flushing usage…");
-    let timer: NodeJS.Timeout | undefined;
-    const deadline = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), SEND_TIMEOUT_MS);
-      timer.unref();
-    });
     try {
-      const outcome = await Promise.race([report("session_end", ctx, target), deadline]);
-      if (outcome === "timeout") log(`final flush timed out after ${SEND_TIMEOUT_MS}ms`, target);
+      await report("session_end", ctx, target);
     } catch (error: unknown) {
       log(`final flush failed: ${error}`, target);
-    } finally {
-      clearTimeout(timer);
-      ctx.ui.setStatus("usage-log", undefined);
     }
   });
 }
