@@ -3,55 +3,14 @@ import {
   isBashToolResult,
   type ExtensionAPI,
   type ExtensionContext,
-  type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { isDefined } from "./lib/isDefined.ts";
 
-const PR_URL = /https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)/;
-const ANY_URL = /(https?:\/\/\S+)/g;
-const IS_URL = /^https?:\/\//;
 const MAX_TITLE = 40;
-const NAME_COLOR = "text";
-const URL_COLOR = "mdLinkUrl";
 
-function paint(label: string, theme: Theme): string {
-  return label
-    .split(ANY_URL)
-    .filter((part) => part.length > 0)
-    .map((part) =>
-      IS_URL.test(part) ? theme.bold(theme.fg(URL_COLOR, part)) : theme.fg(NAME_COLOR, part),
-    )
-    .join("");
-}
-
-function prTitle(url: string, cwd: string): string | undefined {
-  try {
-    const out = execFileSync("gh", ["pr", "view", url, "--json", "title", "-q", ".title"], {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 10_000,
-    }).trim();
-    return out || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function shorten(title: string, max = MAX_TITLE): string {
+function shortenTitle({ title, max }: { title: string; max: number }): string {
   return title.length > max ? `${title.slice(0, max - 1).trimEnd()}…` : title;
-}
-
-function branch(cwd: string): string | undefined {
-  try {
-    const name = execFileSync("git", ["-C", cwd, "symbolic-ref", "--short", "-q", "HEAD"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    return name || undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 export default function (pi: ExtensionAPI) {
@@ -59,12 +18,26 @@ export default function (pi: ExtensionAPI) {
   let status: string | undefined;
 
   const showName = (ctx: ExtensionContext): void => {
-    const name = pi.getSessionName();
     if (!ctx.hasUI) return;
-    const label = status ?? name;
+    const label = status ?? pi.getSessionName();
     ctx.ui.setWidget(
       "session-name",
-      label ? (_tui, theme) => new Text(paint(label, theme), 0, 0) : undefined,
+      isDefined(label) && label.length > 0
+        ? (_tui, theme) =>
+            new Text(
+              label
+                .split(/(https?:\/\/\S+)/g)
+                .filter((part) => part.length > 0)
+                .map((part) =>
+                  /^https?:\/\//.test(part)
+                    ? theme.bold(theme.fg("mdLinkUrl", part))
+                    : theme.fg("text", part),
+                )
+                .join(""),
+              0,
+              0,
+            )
+        : undefined,
     );
   };
 
@@ -75,34 +48,62 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_info_changed", async (_event, ctx) => showName(ctx));
 
   pi.on("before_agent_start", async (event, ctx) => {
-    if (pi.getSessionName()) return;
-    const first = (event.prompt ?? "")
+    if (isDefined(pi.getSessionName()) || event.messageType !== "user") return;
+    const first = event.prompt
       .split("\n")
       .map((line) => line.trim())
       .find((line) => line.length > 0);
-    if (!first) return;
-    const head = branch(ctx.sessionManager.getCwd());
-    const name = head
-      ? `${head}: ${shorten(first, Math.max(20, MAX_TITLE - head.length - 2))}`
-      : shorten(first);
-    status = head ? `${head}: ${first}` : first;
-    pi.setSessionName(name);
+    if (!isDefined(first)) return;
+    let head: string | undefined;
+    try {
+      head = execFileSync(
+        "git",
+        ["-C", ctx.sessionManager.getCwd(), "symbolic-ref", "--short", "-q", "HEAD"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      ).trim();
+    } catch {
+      head = undefined;
+    }
+    if (isDefined(head) && head.length > 0) {
+      status = `${head}: ${first}`;
+      pi.setSessionName(
+        `${head}: ${shortenTitle({ title: first, max: Math.max(20, MAX_TITLE - head.length - 2) })}`,
+      );
+      return;
+    }
+    status = first;
+    pi.setSessionName(shortenTitle({ title: first, max: MAX_TITLE }));
   });
 
   pi.on("tool_result", async (event, ctx) => {
     if (!isBashToolResult(event) || event.isError) return;
-    const command = String((event.input as { command?: string })?.command ?? "");
-    if (!/\bgh\b[\s\S]*\bpr\b[\s\S]*\bcreate\b/.test(command)) return;
+    const command = event.input.command;
+    if (typeof command !== "string" || !/\bgh\b[\s\S]*\bpr\b[\s\S]*\bcreate\b/.test(command)) {
+      return;
+    }
 
-    const match = PR_URL.exec(
-      typeof event.content === "string" ? event.content : JSON.stringify(event.content ?? ""),
+    const match = /https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/(\d+)/.exec(
+      event.content.map((part) => (part.type === "text" ? part.text : "")).join("\n"),
     );
-    if (!match) return;
+    if (!isDefined(match)) return;
 
-    const [url, , , number] = match;
-    const title = prTitle(url, ctx.sessionManager.getCwd());
-    const name = title ? `#${number} ${shorten(title)}` : `#${number}`;
-    status = title ? `${url} ${title}` : url;
+    const [url, number] = match;
+    let title: string | undefined;
+    try {
+      title = execFileSync("gh", ["pr", "view", url, "--json", "title", "-q", ".title"], {
+        cwd: ctx.sessionManager.getCwd(),
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 10_000,
+      }).trim();
+    } catch {
+      title = undefined;
+    }
+    const name =
+      isDefined(title) && title.length > 0
+        ? `#${number} ${shortenTitle({ title, max: MAX_TITLE })}`
+        : `#${number}`;
+    status = isDefined(title) && title.length > 0 ? `${url} ${title}` : url;
     pi.setSessionName(name);
     ctx.ui.notify(`Session named: ${name}`, "info");
   });
