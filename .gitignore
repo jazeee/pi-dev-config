@@ -1,6 +1,7 @@
 auth.json
 trust.json
 models-store.json
+llmproxy-catalog.json
 sessions/
 bin/
 settings.json

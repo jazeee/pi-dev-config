@@ -1,9 +1,12 @@
 {
-  "packages": [],
-  "lastChangelogVersion": "0.84.2",
+  "packages": [
+    "../../code/notable/vivaa/backend/tools/pi/llmproxy-provider",
+    "../../code/notable/vivaa/backend/tools/pi/llmproxy-autoroute",
+    "../../code/notable/vivaa/backend/tools/pi/llmproxy-cost"
+  ],
   "theme": "vibrant",
-  "defaultProvider": "notable-anthropic-vertex",
-  "defaultModel": "claude-opus-5",
+  "defaultProvider": "notable-llmproxy",
+  "defaultModel": "claude-opus-5-5",
   "quietStartup": false,
   "doubleEscapeAction": "tree"
 }
