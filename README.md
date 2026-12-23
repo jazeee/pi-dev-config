@@ -20,7 +20,6 @@ vendored binaries (`bin/`) are git-ignored.
   `gh pr create` succeeds; also renders the name above the editor in the theme accent color.
 - `markdown-links.ts` — rewrites inline links so the URL is what gets link styling.
 - `session-state.ts` — writes session state for the worktree dashboard.
-- `usage-log.ts` — logs token usage.
 
 ## Install
 
